@@ -1,210 +1,213 @@
 #!/usr/bin/env python3
+"""SemVer & CalVer Version Manager for @FaserF Fleet Repositories.
+
+Supports stable, beta, nightly/dev channels, explicit version overrides,
+and updates custom_components/*/manifest.json, config.yaml, pyproject.toml, and package.json.
+"""
+
+from __future__ import annotations
+
 import argparse
+import datetime
+import glob
 import json
+import os
 import re
 import subprocess
-import sys
+from pathlib import Path
 
-MAKEFILE_PATH = "Makefile"
-APP_JSON_PATH = "app.json"
+VER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:(b)(\d+)|(-dev|-nightly|a|rc)(\d+))?$")
 
 
-def get_current_version() -> str:
-    """Get current version from git tags first, then app.json, then Makefile."""
+def find_manifest() -> str | None:
+    """Locate integration manifest.json if present."""
+    matches = sorted(glob.glob("custom_components/*/manifest.json"))
+    return matches[0] if matches else None
+
+
+def get_current_version(manifest_path: str | None = None) -> str:
+    """Resolve highest semantic/CalVer tag or fall back to repository metadata."""
+    manifest_path = manifest_path or find_manifest()
     try:
-        tags = (
-            subprocess.check_output(["git", "tag"], stderr=subprocess.DEVNULL)
-            .decode()
-            .splitlines()
+        tags = subprocess.check_output(
+            ["git", "tag"], stderr=subprocess.DEVNULL, text=True
+        ).splitlines()
+        parsed = []
+        for raw in tags:
+            tag = raw.strip()
+            m = VER_RE.match(tag)
+            if not m:
+                continue
+            y, mo, p, bp, bn, dp, dn = m.groups()
+            rank = 1 if bp else (0 if dp else 2)
+            num = int(bn) if bp else (int(dn) if dp else 0)
+            parsed.append((int(y), int(mo), int(p), rank, num, tag.lstrip("v")))
+        if parsed:
+            return max(parsed)[-1]
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+    if manifest_path and Path(manifest_path).is_file():
+        return str(
+            json.loads(Path(manifest_path).read_text(encoding="utf-8")).get(
+                "version", "1.0.0"
+            )
         )
-        v_tags = []
-        for tag in tags:
-            tag = tag.strip()
-            match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:(b)(\d+)|(\.dev)(\d+))?$", tag)
-            if match:
-                y, m, p, bp, bn, dp, dn = match.groups()
-                v_tags.append(
-                    {
-                        "tag": tag,
-                        "key": (
-                            int(y),
-                            int(m),
-                            int(p),
-                            (1 if bp else (0 if dp else 2)),
-                            (int(bn) if bp else (int(dn) if dp else 0)),
-                        ),
-                    }
-                )
-        if v_tags:
-            return sorted(v_tags, key=lambda x: x["key"], reverse=True)[0][
-                "tag"
-            ].lstrip("v")
-    except subprocess.CalledProcessError:
-        pass
+    if Path("pyproject.toml").is_file():
+        m = re.search(
+            r'^version\s*=\s*"([^"]+)"',
+            Path("pyproject.toml").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        if m:
+            return m.group(1)
+    if Path("package.json").is_file():
+        pkg = json.loads(Path("package.json").read_text(encoding="utf-8"))
+        if pkg.get("version"):
+            return str(pkg["version"])
+    return "1.0.0"
 
-    # Fallback: app.json
-    try:
-        with open(APP_JSON_PATH, "r", encoding="utf-8") as f:
-            return json.load(f).get("version", "0.0.0")
-    except (FileNotFoundError, json.JSONDecodeError):
-        pass
 
-    # Fallback: Makefile
-    try:
-        with open(MAKEFILE_PATH, "r", encoding="utf-8") as f:
-            content = f.read()
-        match = re.search(r"^APP_VERSION\s*:=\s*([^\s#]+)", content, re.MULTILINE)
-        if match:
-            return match.group(1).strip('"')
-    except FileNotFoundError:
-        pass
+def write_version(ver: str, manifest_path: str | None = None) -> None:
+    """Write updated version string to all supported repository metadata files."""
+    clean = ver.lstrip("v")
+    for mf in (
+        [manifest_path]
+        if manifest_path
+        else sorted(glob.glob("custom_components/*/manifest.json"))
+    ):
+        if mf and Path(mf).is_file():
+            data = json.loads(Path(mf).read_text(encoding="utf-8"))
+            data["version"] = clean
+            Path(mf).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
-    return "0.0.0"
+    if Path("pyproject.toml").is_file():
+        txt = Path("pyproject.toml").read_text(encoding="utf-8")
+        new_txt = re.sub(
+            r'^version\s*=\s*".*?"',
+            f'version = "{clean}"',
+            txt,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        if new_txt != txt:
+            Path("pyproject.toml").write_text(new_txt, encoding="utf-8")
+
+    if Path("package.json").is_file():
+        pkg = json.loads(Path("package.json").read_text(encoding="utf-8"))
+        if "version" in pkg:
+            pkg["version"] = clean
+            Path("package.json").write_text(
+                json.dumps(pkg, indent=2) + "\n", encoding="utf-8"
+            )
+
+    if Path("config.yaml").is_file() and Path("Dockerfile").is_file():
+        cfg = Path("config.yaml").read_text(encoding="utf-8")
+        new_cfg = re.sub(
+            r"^version:\s*.*$", f'version: "{clean}"', cfg, count=1, flags=re.MULTILINE
+        )
+        if new_cfg != cfg:
+            Path("config.yaml").write_text(new_cfg, encoding="utf-8")
 
 
 def calculate_version(
-    rtype: str,
+    channel: str,
     level: str = "patch",
     curr: str | None = None,
+    now: datetime.datetime | None = None,
     override: str | None = None,
 ) -> str:
+    """Compute next SemVer/CalVer release version cleanly."""
     if override and override.strip():
-        return override.strip().lstrip("v")
+        return override.strip().lstrip("vV")
 
-    if curr is None:
-        curr = get_current_version()
+    now = now or datetime.datetime.now(datetime.UTC)
+    curr = (curr or get_current_version()).lstrip("vV")
+    m = VER_RE.match(curr)
+    if not m:
+        return (
+            "1.0.0"
+            if channel == "stable"
+            else ("1.0.0b0" if channel == "beta" else "1.0.0-dev0")
+        )
 
-    match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:(b)(\d+)|(\.dev)(\d+))?$", curr)
-    if not match:
-        return "0.0.0"
+    v1, v2, v3 = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    stype = "b" if m.group(4) else (m.group(6) if m.group(6) else None)
+    snum = int(m.group(5) or m.group(7) or 0)
+    is_calver = v1 >= 2020
 
-    v1_str, v2_str, v3_str, b_p, b_n, d_p, d_n = match.groups()
-    v1, v2, v3 = int(v1_str), int(v2_str), int(v3_str)
-    stype = "b" if b_p else (".dev" if d_p else None)
-    snum = int(b_n) if b_p else (int(d_n) if d_p else 0)
+    if is_calver:
+        year, month = now.year, now.month
+        new_cycle = (year != v1) or (month != v2)
+        p = 0 if new_cycle else v3
+        if channel == "stable":
+            if stype and not new_cycle:
+                return f"{year}.{month}.{p}"
+            return f"{year}.{month}.0" if new_cycle else f"{year}.{month}.{p + 1}"
+        if channel == "beta":
+            if new_cycle:
+                return f"{year}.{month}.0b0"
+            if stype == "b":
+                return f"{year}.{month}.{p}b{snum + 1}"
+            if stype:
+                return f"{year}.{month}.{p}b0"
+            return f"{year}.{month}.{p + 1}b0"
+        if new_cycle:
+            return f"{year}.{month}.0-dev0"
+        return (
+            f"{year}.{month}.{p}-dev{snum + 1}"
+            if stype == "-dev"
+            else f"{year}.{month}.{p + 1}-dev0"
+        )
 
-    if rtype == "stable":
-        if stype:
+    if channel == "stable":
+        if stype and level == "patch":
             return f"{v1}.{v2}.{v3}"
         if level == "major":
             return f"{v1 + 1}.0.0"
         if level == "minor":
             return f"{v1}.{v2 + 1}.0"
         return f"{v1}.{v2}.{v3 + 1}"
-    if rtype == "beta":
-        if stype == "b":
+
+    if channel == "beta":
+        if stype == "b" and level == "patch":
             return f"{v1}.{v2}.{v3}b{snum + 1}"
+        if stype == "-dev" and level == "patch":
+            return f"{v1}.{v2}.{v3}b0"
         if level == "major":
             return f"{v1 + 1}.0.0b0"
         if level == "minor":
             return f"{v1}.{v2 + 1}.0b0"
         return f"{v1}.{v2}.{v3 + 1}b0"
-    if rtype in ["dev", "nightly"]:
-        if stype == ".dev":
-            return f"{v1}.{v2}.{v3}.dev{snum + 1}"
-        if level == "major":
-            return f"{v1 + 1}.0.0.dev0"
-        if level == "minor":
-            return f"{v1}.{v2 + 1}.0.dev0"
-        return f"{v1}.{v2}.{v3 + 1}.dev0"
 
-    return curr
+    if stype == "-dev" and level == "patch":
+        return f"{v1}.{v2}.{v3}-dev{snum + 1}"
+    if level == "major":
+        return f"{v1 + 1}.0.0-dev0"
+    if level == "minor":
+        return f"{v1}.{v2 + 1}.0-dev0"
+    return f"{v1}.{v2}.{v3 + 1}-dev0"
 
 
-def write_version(new_version: str) -> None:
-    # Update Makefile
-    try:
-        with open(MAKEFILE_PATH, "r", encoding="utf-8") as f:
-            content = f.read()
-        updated, count = re.subn(
-            r"^(APP_VERSION\s*:=\s*)([^\s#]+)",
-            rf"\g<1>{new_version}",
-            content,
-            flags=re.MULTILINE,
+def main() -> int:
+    """CLI entrypoint for release version resolution."""
+    parser = argparse.ArgumentParser(description="SemVer/CalVer Version Manager")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("bump", "dry-run"):
+        sp = sub.add_parser(name)
+        sp.add_argument(
+            "--type", choices=["stable", "beta", "dev", "nightly"], required=True
         )
-        if count > 0:
-            with open(MAKEFILE_PATH, "w", encoding="utf-8") as f:
-                f.write(updated)
-            print(
-                f"Updated {MAKEFILE_PATH} APP_VERSION → {new_version}", file=sys.stderr
-            )
-    except FileNotFoundError:
-        pass
-
-    # Update app.json
-    try:
-        with open(APP_JSON_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        data["version"] = new_version
-        with open(APP_JSON_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-            f.write("\n")
-        print(f"Updated {APP_JSON_PATH} version → {new_version}", file=sys.stderr)
-    except (FileNotFoundError, json.JSONDecodeError):
-        pass
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Manage project semantic version.")
-    subparsers = parser.add_subparsers(dest="command")
-
-    # ha-openwrt-style subcommand: scripts/version_manager.py bump --type stable --level patch
-    bump_parser = subparsers.add_parser("bump")
-    bump_parser.add_argument(
-        "--type", choices=["stable", "beta", "dev", "nightly"], required=True
-    )
-    bump_parser.add_argument(
-        "--level", choices=["major", "minor", "patch"], default="patch"
-    )
-    bump_parser.add_argument("--override", default=None)
-
-    # Legacy flat flags kept for backward compat
-    parser.add_argument("--get", action="store_true", help="Print current version.")
-    parser.add_argument("--set", help="Set explicit version.")
-    parser.add_argument(
-        "--bump",
-        choices=["major", "minor", "patch", "beta", "dev"],
-        help="Bump version (legacy flat mode).",
-    )
-
+        sp.add_argument("--level", choices=["major", "minor", "patch"], default="patch")
+        sp.add_argument("--override", default="")
     args = parser.parse_args()
 
-    current = get_current_version()
-
-    if args.command == "bump":
-        override_val = (
-            args.override if args.override and args.override.strip() else None
-        )
-        new_v = calculate_version(args.type, args.level, override=override_val)
-        write_version(new_v)
-        print(new_v)
-        return
-
-    # Legacy flat mode
-    if args.get:
-        print(current)
-        return
-
-    if args.set:
-        write_version(args.set)
-        return
-
-    if args.bump:
-        type_map = {
-            "major": ("stable", "major"),
-            "minor": ("stable", "minor"),
-            "patch": ("stable", "patch"),
-            "beta": ("beta", "patch"),
-            "dev": ("dev", "patch"),
-        }
-        rtype, level = type_map[args.bump]
-        new_v = calculate_version(rtype, level, curr=current)
-        write_version(new_v)
-        print(new_v)
-        return
-
-    parser.print_help()
+    new_ver = calculate_version(args.type, args.level, override=args.override)
+    if args.command == "bump" and not os.environ.get("DRY_RUN"):
+        write_version(new_ver)
+    print(new_ver)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

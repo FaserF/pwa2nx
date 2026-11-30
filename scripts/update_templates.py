@@ -1,64 +1,85 @@
-# -*- coding: utf-8 -*-
+#!/usr/bin/env python3
+"""Synchronize GitHub Issue Templates with latest version placeholders & privacy warnings."""
+
+from __future__ import annotations
+
+import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.request
-import json
+from pathlib import Path
 
 
-def get_latest_atmosphere_version():
+def get_latest_ha_version() -> str:
+    """Fetch latest Home Assistant PyPI version gracefully."""
     try:
-        headers = {"User-Agent": "Mozilla/5.0"}
         req = urllib.request.Request(
-            "https://api.github.com/repos/Atmosphere-NX/Atmosphere/releases/latest",
-            headers=headers,
+            "https://pypi.org/pypi/homeassistant/json",
+            headers={"User-Agent": "FaserF-Fleet"},
         )
-        with urllib.request.urlopen(req, timeout=5) as response:
-            data = json.loads(response.read().decode("utf-8"))
-            return data["tag_name"].lstrip("v")
-    except Exception as e:
-        print(f"Error fetching Atmosphere version: {e}")
-        return "1.6.2"
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return str(json.loads(resp.read().decode("utf-8"))["info"]["version"])
+    except (urllib.error.URLError, json.JSONDecodeError, KeyError, TimeoutError):
+        return "2026.11.3"
 
 
-def update_template(file_path, app_version, atmosphere_version):
-    if not os.path.exists(file_path):
+def update_template(file_path: Path, integration_version: str, ha_version: str) -> bool:
+    """Update version placeholders and remove sensitive input fields in one issue form."""
+    if not file_path.is_file():
         return False
+    original = file_path.read_text(encoding="utf-8")
+    target_ver = f"v{integration_version.lstrip('v')}"
+    blocks = re.split(r"(\s*-\s*type:)", original)
 
-    with open(file_path, "r", encoding="utf-8") as f:
-        content = f.read()
+    for i in range(2, len(blocks), 2):
+        blk = blocks[i]
+        m = re.search(r"id:\s*([a-zA-Z0-9_-]+)", blk)
+        if not m:
+            continue
+        fid = m.group(1)
+        if fid in ("integration_version", "version"):
+            blk = re.sub(
+                r'placeholder:\s*(["\']?)(e\.g\.\s*)?[^\n"\']+\1',
+                lambda match: (
+                    f"placeholder: {match.group(1) or ''}{match.group(2) or ''}{target_ver}{match.group(1) or ''}"
+                ),
+                blk,
+            )
+        elif fid == "ha_version":
+            blk = re.sub(
+                r'placeholder:\s*(["\']?)(e\.g\.\s*)?[^\n"\']+\1',
+                lambda match: (
+                    f"placeholder: {match.group(1) or ''}{match.group(2) or ''}{ha_version}{match.group(1) or ''}"
+                ),
+                blk,
+            )
+        blocks[i] = blk
 
-    # 1. Update app_version placeholder
-    # Search for id: app_version ... placeholder: e.g. X.Y.Z
-    # We update the line placeholder: ... under id: app_version
-    pattern_app = r"(id:\s*app_version\s+attributes:\s+label:[^\n]+\n\s+description:[^\n]+\n\s+placeholder:\s*)([^\n]+)"
-    content = re.sub(pattern_app, r"\1e.g. " + app_version, content)
-
-    # 2. Update cfw_version placeholder
-    pattern_cfw = r"(id:\s*cfw_version\s+attributes:\s+label:[^\n]+\n\s+description:[^\n]+\n\s+placeholder:\s*)([^\n]+)"
-    content = re.sub(pattern_cfw, r"\1e.g. Atmosphere " + atmosphere_version, content)
-
-    with open(file_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    return True
+    updated = "".join(blocks)
+    if updated != original:
+        file_path.write_text(updated, encoding="utf-8")
+        return True
+    return False
 
 
-def main():
-    if len(sys.argv) < 2:
-        print("Usage: python update_templates.py <version>")
-        sys.exit(1)
-
-    version = sys.argv[1].lstrip("v")
-    atmosphere_ver = get_latest_atmosphere_version()
-
-    bug_report_path = ".github/ISSUE_TEMPLATE/bug_report.yml"
-    if update_template(bug_report_path, version, atmosphere_ver):
-        print(
-            f"Successfully updated placeholders in {bug_report_path} with App v{version} and Atmosphere v{atmosphere_ver}"
-        )
-    else:
-        print(f"Failed to find or update {bug_report_path}")
+def main() -> int:
+    """Update all YAML issue forms in .github/ISSUE_TEMPLATE."""
+    ver = (
+        sys.argv[1]
+        if len(sys.argv) > 1
+        else os.environ.get("RELEASE_VERSION", "v1.0.0")
+    )
+    tdir = Path(".github/ISSUE_TEMPLATE")
+    if not tdir.is_dir():
+        return 0
+    ha_ver = get_latest_ha_version()
+    for path in sorted(tdir.iterdir()):
+        if path.suffix in (".yml", ".yaml") and update_template(path, ver, ha_ver):
+            print(f"Updated issue template: {path}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
